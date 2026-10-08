@@ -55,4 +55,38 @@ test.describe('nested frame asset version conflicts', () => {
     // The frame is refreshed at its own URL (with `?step=1`), not reset to src.
     await expect(page.getByTestId('frame-version-pane').getByTestId('version-label')).toHaveText('step:1:v2')
   })
+
+  // A version conflict can also surface on a trip through history rather than
+  // on a request: the entry the browser goes back to still holds the frame page
+  // from before the deploy. Recovering must re-request the frame's own URL -
+  // visiting the document URL there loads the top page into the frame, and
+  // because that page embeds the same frame again, the frame renders its own
+  // ancestor chain, itself included, without end.
+  test('recovers a stale nested frame on back without loading the top page into it', async ({ page }) => {
+    test.setTimeout(20_000)
+    const token = 'stale-back'
+
+    await page.goto(`/svelte/frame-version/${token}`)
+    await expect(page.getByTestId('frame-version-pane').getByTestId('version-label')).toHaveText('initial:v1')
+
+    // Push a history entry the way an overlay (e.g. a view stack) does, so the
+    // pre-deploy entry is still there to go back to afterwards.
+    await page.evaluate(() => window.history.pushState({ ...window.history.state }, ''))
+
+    // Deploy, then click inside the frame: the stale version 409s and the
+    // document reloads, as in the version-conflict recovery path.
+    await page.request.get(`/svelte/frame-version/${token}/bump`)
+    await page.getByTestId('version-next-link').click()
+    await expect(page.getByTestId('frame-version-pane').getByTestId('version-label')).toHaveText('initial:v2')
+
+    // Back to the pre-deploy entry, where both the top page and the frame store
+    // the old version.
+    await page.goBack()
+
+    // The frame recovers at its own URL. It must not have loaded the top page,
+    // which would nest `frame-version-page` inside the frame once per render.
+    await expect(page.getByTestId('frame-version-page')).toHaveCount(1)
+    await expect(page.getByTestId('frame-version-pane').getByTestId('frame-version-page')).toHaveCount(0)
+    await expect(page.getByTestId('frame-version-pane').getByTestId('version-label')).toHaveText('initial:v2')
+  })
 })
