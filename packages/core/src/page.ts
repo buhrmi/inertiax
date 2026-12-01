@@ -4,6 +4,7 @@ import { eventHandler } from './eventHandler'
 import { fireNavigateEvent } from './events'
 import { history } from './history'
 import { prefetchedRequests } from './prefetched'
+import { setPendingDeferredProps } from './propRefreshes'
 import { Scroll } from './scroll'
 import { Component, FlashData, Page, PageEvent, PageHandler, PageResolver, RouterInitParams, Visit } from './types'
 import { hrefToUrl, isSameUrlWithoutHash } from './url'
@@ -38,7 +39,7 @@ class CurrentFramePage {
     onFlash,
   }: RouterInitParams<ComponentType>) {
     const prevRemembered = this.page?.rememberedState ?? {}
-    this.page = {
+    this.assignPage({
       ...initialPage,
       flash: initialPage.flash ?? {},
       rescuedProps: initialPage.rescuedProps ?? [],
@@ -46,7 +47,7 @@ class CurrentFramePage {
         ...prevRemembered,
         ...(initialPage.rememberedState ?? {}),
       },
-    }
+    }, initialPage.deferredProps)
     this.swapComponent = swapComponent
     this.resolveComponent = resolveComponent
     this.onFlashCallback = onFlash
@@ -70,7 +71,10 @@ class CurrentFramePage {
       viewTransition = false,
       cached = false,
       initialRender = false,
+      clientSide = false,
       visitId,
+      isCancelled = () => false,
+      onCommit = () => {},
     }: {
       replace?: boolean
       updateBrowserUrl?: boolean
@@ -79,10 +83,19 @@ class CurrentFramePage {
       viewTransition?: Visit['viewTransition']
       cached?: boolean
       initialRender?: boolean
+      clientSide?: boolean
       visitId?: string
+      isCancelled?: () => boolean
+      onCommit?: () => void
     } = {},
   ): Promise<void> {
-    if (Object.keys(page.deferredProps || {}).length) {
+    const previousPendingDeferredProps = this.pendingDeferredProps
+
+    // A client-side visit copies the current page's deferred props, which that
+    // page already requested
+    const isClientVisitToSamePage = clientSide && this.isTheSame(page) && page.url === this.page.url
+
+    if (!isClientVisitToSamePage && Object.keys(page.deferredProps || {}).length) {
       this.pendingDeferredProps = {
         deferredProps: page.deferredProps,
         component: page.component,
@@ -94,6 +107,8 @@ class CurrentFramePage {
       }
     }
 
+    const pendingDeferredProps = this.pendingDeferredProps
+
     this.componentId = {}
 
     const componentId = this.componentId
@@ -104,9 +119,16 @@ class CurrentFramePage {
     }
 
     return this.resolve(page.component, page).then((component) => {
-      if (componentId !== this.componentId) {
+      if (componentId !== this.componentId || isCancelled()) {
+        // A newer page may still load our deferred props, but those of a cancelled visit shouldn't outlive it
+        if (isCancelled() && this.pendingDeferredProps === pendingDeferredProps) {
+          this.pendingDeferredProps = previousPendingDeferredProps
+        }
+
         return
       }
+
+      onCommit()
 
       page.rememberedState ??= {}
 
@@ -120,6 +142,9 @@ class CurrentFramePage {
       const pageForHistory = { ...page, flash: {} }
       const browserUrl = !isServer && !updateBrowserUrl ? window.location.href : page.url
 
+      // A new page replaces the one we booted on, so restore() must stop falling back to its state
+      history.clearInitialState(history.rememberedState, this.frame)
+
       return new Promise<void>((resolve) =>
         replace
           ? history.replaceState(pageForHistory, resolve, this.frame, browserUrl)
@@ -131,8 +156,8 @@ class CurrentFramePage {
           viewTransition = false
         }
 
-        this.page = page
         this.cleared = false
+        this.assignPage(page, this.pendingDeferredPropsFor(page))
 
         if (this.hasOnceProps()) {
           prefetchedRequests.updateCachedOncePropsFromCurrentPage(this.frame)
@@ -168,12 +193,10 @@ class CurrentFramePage {
             Scroll.reset(this.frame, { scrollDocument: !initialRender })
           }
 
-          if (
-            this.pendingDeferredProps &&
-            this.pendingDeferredProps.component === page.component &&
-            this.pendingDeferredProps.url === page.url
-          ) {
-            eventHandler.fireInternalEvent('loadDeferredProps', this.frame, this.pendingDeferredProps.deferredProps)
+          const deferredProps = this.pendingDeferredPropsFor(page)
+
+          if (deferredProps) {
+            eventHandler.fireInternalEvent('loadDeferredProps', this.frame, deferredProps)
           }
 
           this.pendingDeferredProps = null
@@ -204,8 +227,8 @@ class CurrentFramePage {
     }
 
     return this.resolve(page.component, page).then((component) => {
-      this.page = page
       this.cleared = false
+      this.assignPage(page)
       return this.swap({ component, page, preserveState, viewTransition: false })
     })
   }
@@ -228,6 +251,30 @@ class CurrentFramePage {
 
   public hasOnceProps(): boolean {
     return Object.keys(this.page.onceProps ?? {}).length > 0
+  }
+
+  /**
+   * Replace the whole page object and announce it. The partial mutations below
+   * deliberately do not, except `merge()`, which takes a `Partial<Page>` and is
+   * handed a whole page by `history.replaceState`.
+   */
+  protected assignPage(page: Page, pendingDeferredProps?: Page['deferredProps']): void {
+    this.page = page
+
+    setPendingDeferredProps(page.props, pendingDeferredProps, this.frame)
+    if (this.frame === DEFAULT_FRAME) {
+      eventHandler.fireInternalEvent('pageUpdated', page)
+    }
+  }
+
+  protected pendingDeferredPropsFor(page: Page): Page['deferredProps'] {
+    const pending = this.pendingDeferredProps
+
+    if (!pending || pending.component !== page.component || pending.url !== page.url) {
+      return undefined
+    }
+
+    return pending.deferredProps
   }
 
   public merge(data: Partial<Page>): void {

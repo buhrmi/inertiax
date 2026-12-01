@@ -6,6 +6,21 @@ This fork of Inertia.js removes Vue and React adapters, replaces Axios with
 
 ---
 
+## Unreleased
+
+Merged upstream `3.x` through `v3.11.0`, retaining Svelte-only support,
+`inertiax-*` package names, and frame-aware navigation.
+
+### Added
+- Live props, broadcast transport adapters, socket IDs, and `useProp`.
+- QUERY visits and per-entry history encryption IVs.
+
+### Fixed
+- Request cancellation, cached visits, history restoration, and remembered
+  state handling, including isolation between frames.
+
+---
+
 ## [11.2.1]
 
 ### Fixed

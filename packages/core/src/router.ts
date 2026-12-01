@@ -4,12 +4,14 @@ import { progress } from '.'
 import { config } from './config'
 import { eventHandler } from './eventHandler'
 import { fireBeforeEvent, fireClientVisitEvent, fireFlashEvent, fireNavigateEvent } from './events'
+import { isFormData } from './formData'
 import { history } from './history'
 import { InitialVisit } from './initialVisit'
 import { setPathPreservingIdentity, stripTopLevelUndefined } from './objectUtils'
 import { page as currentPage } from './page'
 import { polls } from './polls'
 import { prefetchedRequests } from './prefetched'
+import { clearPendingDeferredProps } from './propRefreshes'
 import Queue from './queue'
 import { Request } from './request'
 import { RequestParams } from './requestParams'
@@ -24,7 +26,6 @@ import {
   GlobalEventNames,
   GlobalEventResult,
   InFlightPrefetch,
-  Method,
   OptimisticCallback,
   Page,
   PageFlashData,
@@ -43,13 +44,7 @@ import {
   VisitOptions,
 } from './types'
 import { uid } from './uid'
-import {
-  hrefToUrl,
-  isSameUrlWithoutHash,
-  isSameUrlWithoutQueryOrHash,
-  isUrlMethodPair,
-  transformUrlAndData,
-} from './url'
+import { hrefToUrl, isSameUrlWithoutQueryOrHash, isUrlMethodPair, transformUrlAndData } from './url'
 
 const noop = () => {}
 const DEFAULT_FRAME = '_top'
@@ -124,6 +119,12 @@ export class Router {
       }
 
       this.loadDeferredProps(deferredProps)
+    })
+
+    eventHandler.on('leavePage', (frame: string, pageUrl: URL) => {
+      if (frame === this.frame) {
+        this.cancelAsyncRequestsFor(pageUrl)
+      }
     })
 
     eventHandler.on('historyQuotaExceeded', (frame: string, url: string) => {
@@ -220,6 +221,8 @@ export class Router {
       return
     }
 
+    this.cancelAll({ prefetch: false })
+
     history
       .decrypt(frameState.page, this.frame)
       .then((data) => {
@@ -233,8 +236,6 @@ export class Router {
         if (!currentPage.isCleared(this.frame) && isEqual(currentPage.getWithoutFlashData(this.frame), data)) {
           return
         }
-
-        this.cancelAll({ prefetch: false })
 
         currentPage
           .setQuietly(data, { preserveState: this.frame === DEFAULT_FRAME }, this.frame)
@@ -308,6 +309,14 @@ export class Router {
     return this.visit(url, { preserveState: true, ...options, method: 'delete' })
   }
 
+  public query<T extends RequestPayload = RequestPayload>(
+    url: URL | string | UrlMethodPair,
+    data: T = {} as T,
+    options: VisitHelperOptions<T> = {},
+  ): void {
+    return this.visit(url, { preserveState: true, ...options, method: 'query', data })
+  }
+
   public reload<T extends RequestPayload = RequestPayload>(options: ReloadOptions<T> = {}): void {
     return this.doReload(options)
   }
@@ -326,8 +335,15 @@ export class Router {
     // frame's URL, so this works for both the top frame and nested frames.
     const href = currentPage.get(this.frame)?.url || window.location.href
 
+    // A page rendered by a QUERY visit is reloaded with the same request body, unless another method is given.
+    const queryMethodData = options.method || isFormData(options.data) ? undefined : currentPage.get(this.frame).queryMethodData
+    const queryMethodOptions = queryMethodData
+      ? { method: 'query' as const, data: { ...queryMethodData, ...options.data } as T, queryMethodReload: true }
+      : {}
+
     return this.visit(href, {
       ...options,
+      ...queryMethodOptions,
       preserveScroll: true,
       preserveState: true,
       async: true,
@@ -404,10 +420,12 @@ export class Router {
   public cancelAll({ async = true, prefetch = true, sync = true } = {}): void {
     if (async) {
       this.asyncRequestStream.cancelInFlight({ prefetch })
+      prefetchedRequests.interruptInFlight({ async: true, frame: this.frame })
     }
 
     if (sync) {
       this.syncRequestStream.cancelInFlight()
+      prefetchedRequests.interruptInFlight({ async: false, frame: this.frame })
     }
   }
 
@@ -424,6 +442,17 @@ export class Router {
     // Only clean up per-frame event handlers for non-top frames.
     // We intentionally keep the page state (including rememberedState)
     // so that useRemember data survives frame unmount/remount cycles.
+  }
+
+  /**
+   * Cancels the in-flight requests for a page we're leaving, like deferred props, partial reloads and polls.
+   * Prefetches, optimistic requests, and background async visits to other pages are left untouched.
+   */
+  protected cancelAsyncRequestsFor(pageUrl: URL): void {
+    this.asyncRequestStream.cancelInFlight(
+      (request) =>
+        !request.isPrefetch() && !request.isOptimistic() && isSameUrlWithoutQueryOrHash(request.getUrl(), pageUrl),
+    )
   }
 
   public poll(interval: number, requestOptions: ReloadOptions | (() => ReloadOptions) = {}, options: PollOptions = {}) {
@@ -478,31 +507,11 @@ export class Router {
       return
     }
 
-    const currentPageUrl = hrefToUrl(currentPage.get(this.frame).url)
-    const isPartialReload = visit.only.length > 0 || visit.except.length > 0 || visit.reset.length > 0
-
-    // For partial reloads, only compare the base URL (origin + pathname) to allow
-    // concurrent requests with different query params to the same page
-    const isSamePage = isPartialReload
-      ? isSameUrlWithoutQueryOrHash(visit.url, currentPageUrl)
-      : isSameUrlWithoutHash(visit.url, currentPageUrl)
-
-    if (!isSamePage) {
-      // Cancel in-flight requests aimed at the page we're navigating away from
-      // (deferred props, partial reloads, plain reloads), but leave prefetches,
-      // optimistic requests, and background async visits to other pages untouched
-      this.asyncRequestStream.cancelInFlight(
-        (request) =>
-          !request.isPrefetch() &&
-          !request.isOptimistic() &&
-          isSameUrlWithoutQueryOrHash(request.getUrl(), currentPageUrl),
-      )
-    }
-
     // Interrupt in-flight requests before taking the optimistic snapshot
     // so that any previous optimistic state is restored first
     if (!visit.async) {
       this.syncRequestStream.interruptInFlight()
+      prefetchedRequests.interruptInFlight({ async: false, frame: this.frame })
     }
 
     let optimisticId: number | null = null
@@ -523,7 +532,7 @@ export class Router {
 
       if (prefetched) {
         progress.reveal(prefetched.inFlight)
-        prefetchedRequests.use(prefetched, requestParams)
+        prefetchedRequests.use(prefetched, requestParams, this.frame)
       } else {
         progress.reveal(true)
         const requestStream = visit.async ? this.asyncRequestStream : this.syncRequestStream
@@ -587,12 +596,6 @@ export class Router {
     options: VisitOptions = {},
     prefetchOptions: Partial<PrefetchOptions> = {},
   ) {
-    const method: Method = options.method ?? (isUrlMethodPair(href) ? href.method : 'get')
-
-    if (method !== 'get') {
-      throw new Error('Prefetch requests must use the GET method')
-    }
-
     const visit: PendingVisit = this.getPendingVisit(href, {
       ...options,
       async: true,
@@ -601,11 +604,16 @@ export class Router {
       viewTransition: false,
     })
 
+    if (visit.method !== 'get' && visit.method !== 'query') {
+      throw new Error('Prefetch requests must use the GET or QUERY method')
+    }
+
     const visitUrl = visit.url.origin + visit.url.pathname + visit.url.search
     const currentUrl = window.location.origin + window.location.pathname + window.location.search
 
-    if (visitUrl === currentUrl) {
-      // Don't prefetch the current page, you're already on it
+    if (visit.method === 'get' && visitUrl === currentUrl) {
+      // Don't prefetch the current page, you're already on it. A QUERY request carries
+      // its data in the body, so the same URL may still return a different page.
       return
     }
 
@@ -786,19 +794,33 @@ export class Router {
 
     const flash = typeof params.flash === 'function' ? params.flash(current.flash) : params.flash
 
-    const { viewTransition, onError, onFinish, onFlash, onSuccess, ...pageParams } = params
+    const { viewTransition, preserveFlash, onError, onFinish, onFlash, onSuccess, ...pageParams } = params
 
     const page = {
       ...current,
+      clearHistory: false,
       ...pageParams,
-      flash: flash ?? {},
+      flash: preserveFlash ? current.flash : (flash ?? {}),
       props: props as Page['props'],
+    }
+
+    if (
+      page.component !== current.component ||
+      !isSameUrlWithoutQueryOrHash(hrefToUrl(page.url), hrefToUrl(current.url))
+    ) {
+      delete page.queryMethodData
     }
 
     const preserveScroll = RequestParams.resolvePreserveOption(params.preserveScroll ?? false, page)
     const preserveState = RequestParams.resolvePreserveOption(params.preserveState ?? false, page)
 
     const visitId = this.createVisitId()
+
+    const currentPageUrl = hrefToUrl(current.url)
+
+    if (!isSameUrlWithoutQueryOrHash(hrefToUrl(page.url), currentPageUrl)) {
+      this.cancelAsyncRequestsFor(currentPageUrl)
+    }
 
     return currentPage
       .set(page, {
@@ -807,6 +829,7 @@ export class Router {
         preserveScroll,
         preserveState,
         viewTransition,
+        clientSide: true,
         visitId,
       }, this.frame)
       .then(() => {
@@ -814,7 +837,7 @@ export class Router {
 
         const currentFlash = currentPage.get(this.frame).flash
 
-        if (Object.keys(currentFlash).length > 0) {
+        if (!preserveFlash && Object.keys(currentFlash).length > 0) {
           fireFlashEvent(currentFlash, this.frame)
           onFlash?.(currentFlash)
         }
@@ -885,14 +908,16 @@ export class Router {
     const onceProps: NonNullable<Page['onceProps']> = {}
 
     Object.entries(current.onceProps ?? {}).forEach(([key, onceProp]) => {
-      if (get(props, onceProp.prop) !== undefined) {
-        // The visit provided its own value, so we can't claim to remember the once prop
-        return
-      }
-
       const currentValue = get(current.props, onceProp.prop)
 
       if (currentValue === undefined) {
+        return
+      }
+
+      const providedValue = get(props, onceProp.prop)
+
+      if (providedValue !== undefined && !isEqual(providedValue, currentValue)) {
+        // The visit provided a different value, so we can't claim to remember the once prop
         return
       }
 
@@ -1073,5 +1098,9 @@ export class Router {
         this.doReload({ only: props, deferredProps: true, preserveErrors: true })
       })
     }
+
+    // Each reload that started now claims its own props, and one a `before`
+    // listener cancelled never will, so the page's claim ends here either way
+    clearPendingDeferredProps(this.frame)
   }
 }

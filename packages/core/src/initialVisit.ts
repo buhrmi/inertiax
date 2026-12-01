@@ -34,8 +34,8 @@ export class InitialVisit {
     history
       .decrypt(null, frame)
       .then((data) => {
-        if (currentPage.get().version !== data.version) {
-          this.handleDefault()
+        if (currentPage.get(frame).version !== data.version) {
+          this.handleDefault(frame)
           return
         }
 

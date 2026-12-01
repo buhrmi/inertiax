@@ -3,6 +3,7 @@ import { get } from 'es-toolkit/compat'
 import { HttpCancelledError } from './httpErrors'
 import { objectsAreEqual } from './objectUtils'
 import { page as currentPage } from './page'
+import { trackPropRefresh, untrackPropRefresh } from './propRefreshes'
 import { Response } from './response'
 import { timeToMs } from './time'
 import {
@@ -20,7 +21,15 @@ class PrefetchedRequests {
   protected cached: PrefetchedResponse[] = []
   protected inFlightRequests: InFlightPrefetch[] = []
   protected removalTimers: PrefetchRemovalTimer[] = []
-  protected currentUseId: string | null = null
+  protected currentUses = new Map<
+    string,
+    {
+      id: string
+      async: boolean
+      params: InternalActiveVisit
+      response: Response | null
+    }
+  >()
 
   public add(
     params: ActiveVisit,
@@ -209,42 +218,91 @@ class PrefetchedRequests {
     return this.findCached(params) || this.findInFlight(params)
   }
 
-  public use(prefetched: PrefetchedResponse | InFlightPrefetch, params: ActiveVisit) {
+  public use(prefetched: PrefetchedResponse | InFlightPrefetch, params: ActiveVisit, frame = '_top') {
     const id = `${params.url.pathname}-${Date.now()}-${Math.random().toString(36).substring(7)}`
-
-    this.currentUseId = id
 
     const consumedParams: InternalActiveVisit = {
       ...params,
       cached: true,
     }
 
-    return prefetched.response.then(
-      (response) => {
-        if (this.currentUseId !== id) {
-          // They've since gone on to `use` a different request,
-          // so we should ignore this one
-          return
-        }
+    this.currentUses.set(frame, { id, async: params.async, params: consumedParams, response: null })
 
-        response.mergeParams({ ...consumedParams, onPrefetched: () => {} })
+    // A visit waiting on a prefetch is waiting on a request all the same, so it
+    // claims the props it refreshes until it is done
+    trackPropRefresh(consumedParams)
 
-        // If this was a one-time cache, remove it
-        // (generally a prefetch="click" request with no specified cache value)
-        this.removeSingleUseItems(params)
+    return prefetched.response
+      .then(
+        (response) => {
+          const currentUse = this.currentUses.get(frame)
+          if (currentUse?.id !== id) {
+            // They've since gone on to `use` a different request,
+            // so we should ignore this one
+            return
+          }
 
-        return response.handle()
-      },
-      (error) => {
-        if (!(error instanceof HttpCancelledError)) {
-          throw error
-        }
+          response.mergeParams({ ...consumedParams, onPrefetched: () => {} })
 
-        consumedParams.onCancel()
-        consumedParams.cancelled = true
-        consumedParams.onFinish(consumedParams)
-      },
-    )
+          // If this was a one-time cache, remove it
+          // (generally a prefetch="click" request with no specified cache value)
+          this.removeSingleUseItems(params)
+
+          currentUse.response = response
+
+          return response.handle().finally(() => {
+            if (this.currentUses.get(frame)?.id === id) {
+              this.currentUses.delete(frame)
+            }
+          })
+        },
+        (error) => {
+          if (!(error instanceof HttpCancelledError)) {
+            throw error
+          }
+
+          if (this.currentUses.get(frame)?.id === id) {
+            this.currentUses.delete(frame)
+          }
+
+          this.cancelUse(consumedParams)
+        },
+      )
+      .finally(() => untrackPropRefresh(consumedParams))
+  }
+
+  /**
+   * A cached response isn't part of a request stream, so the router interrupts it here, like an in-flight
+   * request of the stream its visit belongs to. One that's still waiting for its prefetch is cancelled.
+   */
+  public interruptInFlight({ async, frame = '_top' }: { async: boolean; frame?: string }): void {
+    const use = this.currentUses.get(frame)
+
+    if (use?.async !== async) {
+      return
+    }
+
+    this.currentUses.delete(frame)
+
+    if (use.response) {
+      use.response.interrupt()
+    } else {
+      this.cancelUse(use.params)
+    }
+  }
+
+  /**
+   * Both the router and a cancelled prefetch can cancel a visit that's waiting for it, but it only finishes once.
+   */
+  protected cancelUse(params: InternalActiveVisit): void {
+    if (params.cancelled) {
+      return
+    }
+
+    params.cancelled = true
+    untrackPropRefresh(params)
+    params.onCancel()
+    params.onFinish(params)
   }
 
   protected removeSingleUseItems(params: ActiveVisit) {

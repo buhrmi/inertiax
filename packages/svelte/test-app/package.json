@@ -9,15 +9,17 @@
     "type-check": "svelte-check --tsconfig ./tsconfig.json"
   },
   "devDependencies": {
+    "@laravel/echo-svelte": "^2.4.0",
     "@sveltejs/vite-plugin-svelte": "^7.2.0",
     "@tsconfig/svelte": "^5.0.8",
     "@types/node": "^24.13.3",
     "eslint-plugin-svelte": "^3.22.0",
+    "laravel-echo": "^2.4.0",
     "nodemon": "^3.1.14",
-    "svelte": "^5.56.7",
+    "svelte": "^5.57.3",
     "svelte-check": "^4.7.3",
     "typescript": "^6.0.3",
-    "vite": "^8.1.5"
+    "vite": "^8.3.5"
   },
   "dependencies": {
     "inertiax-core": "workspace:*",

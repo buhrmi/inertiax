@@ -1,7 +1,7 @@
 import { config as coreConfig } from 'inertiax-core'
 import type { SvelteInertiaAppConfig } from './types'
 
-export { createRouter, http, progress, router } from 'inertiax-core'
+export { createRouter, http, progress, router, socketId } from 'inertiax-core'
 export { default as App } from './components/App.svelte'
 export { default as Frame } from './components/Frame.svelte'
 export { createForm } from './components/createForm'
@@ -26,6 +26,7 @@ export {
 export { default as useHttp } from './useHttp.svelte'
 export { default as usePoll } from './usePoll.svelte'
 export { default as usePrefetch } from './usePrefetch.svelte'
+export { type InertiaProp, default as useProp } from './useProp.svelte'
 export { default as useRemember } from './useRemember.svelte'
 export { DEFAULT_FRAME, setFrameContext, useFrameContext, useFrame, useFrameRouter } from './frameContext.svelte'
 

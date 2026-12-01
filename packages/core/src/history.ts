@@ -408,8 +408,7 @@ class History {
     const initial = this.getInitial(frame)
 
     if (initial && initial[key] !== undefined) {
-      delete initial[key]
-      this.setInitial(initial, frame)
+      this.setInitial({ ...initial, [key]: undefined }, frame)
     }
   }
 

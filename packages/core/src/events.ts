@@ -66,3 +66,7 @@ export const fireFlashEvent = (flash: any, frame: string) => {
 export const fireLocationEvent = (url: any, versionChange: any, frame: string) => {
   return fireEvent('location', { cancelable: true, detail: { url, versionChange, frame } })
 }
+
+export const fireLiveEvent: GlobalEventTrigger<'live'> = (details) => {
+  return fireEvent('live', { cancelable: true, detail: details })
+}
