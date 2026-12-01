@@ -4,7 +4,7 @@
 
   const panePage: Page = {
     component: 'SSR/FrameInitialPane',
-    props: { message: 'Rendered from initialPage' },
+    props: { errors: {}, message: 'Rendered from initialPage' },
     url: '/ssr/frame-initial-page/pane',
     version: null,
     rescuedProps: [],

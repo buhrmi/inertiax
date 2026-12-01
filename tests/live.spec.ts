@@ -30,6 +30,140 @@ const setHidden = (page: Page, hidden: boolean) =>
     document.dispatchEvent(new Event('visibilitychange'))
   }, hidden)
 
+test.describe('Live props in frames', () => {
+  test('shares subscriptions while delivering values and cancellation independently', async ({ page }) => {
+    await page.goto('/live-frames?liveThrottle=0')
+    const first = page.getByTestId('first')
+    const second = page.getByTestId('second')
+    await expect(first.getByTestId('pane-name')).toHaveText('first')
+    await expect(second.getByTestId('pane-name')).toHaveText('second')
+    expect(await page.evaluate(() => window.__inertiaLive.subscriptions())).toEqual([
+      'public:frame-counts::CountUpdated',
+    ])
+
+    await emit(page, 'frame-counts', 'CountUpdated', { __inertia: { props: { count: 'broadcast' } } })
+    await expect(page.getByTestId('top-count')).toHaveText('broadcast')
+    await expect(first.getByTestId('pane-count')).toHaveText('broadcast')
+    await expect(second.getByTestId('pane-count')).toHaveText('broadcast')
+    await expect(page.getByTestId('top-events')).toHaveText('1:_top')
+    await expect(first.getByTestId('pane-events')).toHaveText('1:live-first')
+    await expect(second.getByTestId('pane-events')).toHaveText('1:live-second')
+    await expect(page).toHaveURL('/live-frames?liveThrottle=0')
+
+    await first.getByRole('button', { name: 'Toggle cancel' }).click()
+    await emit(page, 'frame-counts', 'CountUpdated', { __inertia: { props: { count: 'second broadcast' } } })
+    await expect(page.getByTestId('top-count')).toHaveText('second broadcast')
+    await expect(first.getByTestId('pane-count')).toHaveText('broadcast')
+    await expect(second.getByTestId('pane-count')).toHaveText('second broadcast')
+
+    const topResponse = page.waitForResponse(
+      (response) =>
+        response.url().includes('/live-frames?') && response.request().headers()['x-inertia-partial-data'] === 'count',
+    )
+    const secondResponse = page.waitForResponse(
+      (response) =>
+        response.url().includes('/live-frames/pane/second') &&
+        response.request().headers()['x-inertia-partial-data'] === 'count',
+    )
+    await emit(page, 'frame-counts', 'CountUpdated')
+    await Promise.all([topResponse, secondResponse])
+    await expect(page.getByTestId('top-count')).not.toHaveText('second broadcast')
+    await expect(first.getByTestId('pane-count')).toHaveText('broadcast')
+    await expect(second.getByTestId('pane-count')).not.toHaveText('second broadcast')
+  })
+
+  test('retains shared subscriptions until the last frame leaves and cancels pending work on unmount', async ({
+    page,
+  }) => {
+    await page.goto('/live-frames?liveThrottle=0')
+    const first = page.getByTestId('first')
+    const second = page.getByTestId('second')
+    await expect(first.getByTestId('pane-name')).toHaveText('first')
+    await expect(second.getByTestId('pane-name')).toHaveText('second')
+
+    const firstRequests: string[] = []
+    page.on('request', (request) => {
+      if (request.url().includes('/live-frames/pane/first')) firstRequests.push(request.url())
+    })
+    await page.evaluate(() => {
+      window.__inertiaLive.emit('frame-counts', 'CountUpdated')
+      document.querySelector<HTMLButtonElement>('button')!.click()
+    })
+    await expect(first.getByTestId('pane-name')).toHaveCount(0)
+    await page.waitForTimeout(150)
+    expect(firstRequests).toEqual([])
+    expect(await page.evaluate(() => window.__inertiaLive.subscriptions())).toHaveLength(1)
+
+    await second.getByRole('button', { name: 'Leave frame' }).click()
+    await expect(second.getByTestId('empty-frame')).toBeVisible()
+    expect(await page.evaluate(() => window.__inertiaLive.subscriptions())).toHaveLength(1)
+
+    await page.getByRole('button', { name: 'Toggle first frame' }).click()
+    await expect(first.getByTestId('pane-name')).toHaveText('first')
+    await emit(page, 'frame-counts', 'CountUpdated', { __inertia: { props: { count: 'remounted' } } })
+    await expect(first.getByTestId('pane-count')).toHaveText('remounted')
+
+    await page.goto('/')
+    expect(await page.evaluate(() => window.__inertiaLive?.subscriptions() ?? [])).toEqual([])
+  })
+
+  test('does not subscribe a frame whose initial request finishes after it unmounts', async ({ page }) => {
+    let release!: () => void
+    const hold = new Promise<void>((resolve) => (release = resolve))
+    await page.route('**/live-frames/pane/first', async (route) => {
+      await hold
+      await route.continue()
+    })
+    const firstRequests: string[] = []
+    page.on('request', (request) => {
+      if (request.url().includes('/live-frames/pane/first')) firstRequests.push(request.url())
+    })
+
+    try {
+      await page.goto('/live-frames?liveThrottle=0')
+      await expect(page.getByTestId('second').getByTestId('pane-name')).toHaveText('second')
+      await page.getByRole('button', { name: 'Toggle first frame' }).click()
+      const response = page.waitForResponse('**/live-frames/pane/first')
+      release()
+      await response
+      await page.waitForTimeout(50)
+      await emit(page, 'frame-counts', 'CountUpdated')
+      await page.waitForTimeout(150)
+      expect(firstRequests).toHaveLength(1)
+    } finally {
+      release()
+    }
+  })
+
+  test('refreshes each mounted frame on reconnect', async ({ page }) => {
+    await page.goto('/live-frames?liveThrottle=0')
+    await expect(page.getByTestId('first').getByTestId('pane-name')).toHaveText('first')
+    await expect(page.getByTestId('second').getByTestId('pane-name')).toHaveText('second')
+    const responses = [
+      page.waitForResponse(
+        (response) =>
+          response.url().includes('/live-frames?') && !!response.request().headers()['x-inertia-partial-data'],
+      ),
+      page.waitForResponse(
+        (response) =>
+          response.url().includes('/live-frames/pane/first') &&
+          !!response.request().headers()['x-inertia-partial-data'],
+      ),
+      page.waitForResponse(
+        (response) =>
+          response.url().includes('/live-frames/pane/second') &&
+          !!response.request().headers()['x-inertia-partial-data'],
+      ),
+    ]
+    await page.evaluate(() => {
+      window.__inertiaLive.status(true)
+      window.__inertiaLive.status(false)
+      window.__inertiaLive.status(true)
+    })
+    await Promise.all(responses)
+  })
+})
+
 test.describe('Live props', () => {
   test('it subscribes to the live props the server sent and reloads the ones an event feeds', async ({ page }) => {
     pageLoads.watch(page)

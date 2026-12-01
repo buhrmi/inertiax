@@ -17,6 +17,9 @@ onlyBuiltDependencies:
 
 overrides:
   '@tailwindcss/typography>postcss-selector-parser': '^7.1.6'
+  # Patched versions remain within the affected ESLint dependencies' ranges.
+  'eslint>cross-spawn': '^7.1.2'
+  '@eslint/eslintrc>js-yaml': '^4.3.2'
   # GHSA-g3hv-75wg-m249: no patched 10.x, nodemon and eslint ranges still exclude 11.x
   minimatch@<11.0.1: '^11.0.1'
 

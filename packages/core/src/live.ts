@@ -1,17 +1,18 @@
 import { get, toPath } from 'es-toolkit/compat'
-import { router } from '.'
 import { eventHandler } from './eventHandler'
 import { fireLiveEvent } from './events'
 import { liveChannelKey } from './liveChannel'
 import { setPathPreservingIdentity } from './objectUtils'
 import { page as currentPage } from './page'
 import { propRefreshes } from './propRefreshes'
+import type { Router } from './router'
 import { socketId } from './socketId'
 import {
   AnyLiveTransport,
   LiveChannel,
   LiveChannelTransport,
   LiveEnvelope,
+  LiveEventHandler,
   LiveOption,
   LiveOptions,
   LiveProp,
@@ -91,10 +92,7 @@ const liveEventName = (payload: unknown): string | undefined => envelope(payload
  * subscriptions, and an incoming event marks the props it feeds for reload in
  * one throttled partial request.
  */
-class Live {
-  protected transport: AnyLiveTransport | null = null
-  protected throttle = DEFAULT_THROTTLE
-  protected pauseWhenHidden = true
+class LiveFrame {
   protected liveProps: Record<string, LiveProp> = {}
   protected subscriptions = new Map<string, Subscription>()
   protected unsubscribers = new Map<string, VoidFunction>()
@@ -104,60 +102,34 @@ class Live {
   protected incoming = new Map<string, unknown>()
   protected incomingPage: string | null = null
   protected pendingWrite: number | null = null
+  protected disposed = false
 
-  /**
-   * A second configure is ignored because existing listeners and subscriptions
-   * have no disposal path for swapping transports.
-   */
-  public configure(live: LiveOption): void {
-    if (typeof window === 'undefined' || this.transport) {
-      return
+  constructor(
+    protected readonly router: Router,
+    protected readonly transport: AnyLiveTransport,
+    protected readonly throttle: number,
+    protected readonly pauseWhenHidden: boolean,
+  ) {}
+
+  public reconnect(): void {
+    Object.keys(this.liveProps)
+      .filter((prop) => this.isRequested(prop))
+      .forEach((prop) => this.markDirty(prop, { force: true }))
+    this.scheduleFlush()
+  }
+
+  public destroy(): void {
+    this.disposed = true
+    this.clearTimeout()
+    if (this.pendingWrite !== null) {
+      window.clearTimeout(this.pendingWrite)
+      this.pendingWrite = null
     }
-
-    const options: LiveOptions = isTransport(live) ? { transport: live } : live
-
-    this.transport = options.transport
-    this.throttle = options.throttle ?? DEFAULT_THROTTLE
-    this.pauseWhenHidden = options.pauseWhenHidden ?? true
-
-    // A default only, so a resolver the app chose itself is left alone. Bound,
-    // since a transport written as a class reads its connection off `this`.
-    if (this.transport.socketId) {
-      socketId.resolveUsingDefault(this.transport.socketId.bind(this.transport))
-    }
-
-    eventHandler.on('pageUpdated', (page: Page) => this.sync(page))
-
-    propRefreshes.onChange(() => this.scheduleFlush())
-
-    visibility.onChange((hidden) => {
-      if (!hidden) {
-        this.scheduleFlush()
-      }
-    })
-
-    let wasConnected = false
-    let hasConnected = false
-
-    this.transport.onStatusChange?.((connected) => {
-      const reconnected = connected && !wasConnected && hasConnected
-
-      wasConnected = connected
-      hasConnected ||= connected
-
-      if (reconnected) {
-        // Events that fired while the connection was down never arrived, so
-        // every live prop is potentially stale
-        Object.keys(this.liveProps)
-          .filter((prop) => this.isRequested(prop))
-          .forEach((prop) => this.markDirty(prop, { force: true }))
-        this.scheduleFlush()
-      }
-    })
-
-    if (currentPage.get()) {
-      this.sync(currentPage.get())
-    }
+    this.unsubscribers.forEach((unsubscribe) => unsubscribe())
+    this.unsubscribers.clear()
+    this.subscriptions.clear()
+    this.dirty.clear()
+    this.incoming.clear()
   }
 
   /**
@@ -168,14 +140,23 @@ class Live {
     return this.pauseWhenHidden && visibility.isHidden()
   }
 
-  protected sync(page: Page): void {
-    const transport = this.transport
-
-    if (!transport) {
+  public sync(page: Page): void {
+    if (this.disposed) {
       return
     }
 
+    const transport = this.transport
+
     this.liveProps = page.liveProps ?? {}
+
+    // Queued values and reloads belong to the page on which they arrived.
+    if (this.incomingPage !== pageKey(page)) {
+      this.incoming.clear()
+      this.dirty.clear()
+      this.clearTimeout()
+      this.flushedAt.clear()
+      this.incomingPage = pageKey(page)
+    }
 
     const desired = new Map<string, Subscription>()
 
@@ -203,11 +184,16 @@ class Live {
     // Subscribe before unsubscribing so refcounted transports keep shared
     // channels alive while the event set changes.
     wanted.forEach((subscribe, key) => {
-      if (this.unsubscribers.has(key)) {
+      if (this.disposed || this.unsubscribers.has(key)) {
         return
       }
 
-      this.unsubscribers.set(key, subscribe())
+      const unsubscribe = subscribe()
+      if (this.disposed) {
+        unsubscribe()
+      } else {
+        this.unsubscribers.set(key, unsubscribe)
+      }
     })
 
     this.unsubscribers.forEach((unsubscribe, key) => {
@@ -222,16 +208,6 @@ class Live {
         this.dirty.delete(prop)
       }
     })
-
-    // Values are collected for the page they arrived on. A page swap leaves
-    // them meaningless, even where the new page happens to declare the same
-    // prop, so they go rather than land on data they never described. Throttle
-    // windows go with them, since the new page owes nothing for the old one.
-    if (this.incomingPage !== pageKey(page)) {
-      this.incoming.clear()
-      this.flushedAt.clear()
-      this.incomingPage = pageKey(page)
-    }
 
     this.incoming.forEach((_value, prop) => {
       if (!(prop in this.liveProps)) {
@@ -308,6 +284,7 @@ class Live {
       channel: subscription.channel,
       event: subscription.event,
       payload,
+      frame: this.router.frame,
     })
 
     if (cancelled) {
@@ -322,7 +299,7 @@ class Live {
     props.forEach((prop) => {
       // A request already claims this prop and read the database after the
       // broadcast did, so let the reload win and drop the value.
-      const usable = prop in values && !propRefreshes.isRefreshing(prop)
+      const usable = prop in values && !propRefreshes.isRefreshing(prop, this.router.frame)
 
       if (usable) {
         // A value supersedes a reload this prop was still queued for
@@ -350,7 +327,10 @@ class Live {
    * even though the server sends its listeners along.
    */
   protected isRequested(prop: string): boolean {
-    return get(currentPage.get().props, prop) !== undefined || propRefreshes.isRefreshing(prop)
+    return (
+      get(currentPage.get(this.router.frame).props, prop) !== undefined ||
+      propRefreshes.isRefreshing(prop, this.router.frame)
+    )
   }
 
   /**
@@ -384,7 +364,7 @@ class Live {
     // `order` from the payload and lose the narrower write.
     values.sort(([a], [b]) => toPath(a).length - toPath(b).length)
 
-    router.replace({
+    this.router.replace({
       preserveScroll: true,
       preserveState: true,
       preserveFlash: true,
@@ -408,7 +388,7 @@ class Live {
    * Keeps whichever deadline comes first, so a prop that owes nothing never
    * waits out a slower neighbour's timer.
    */
-  protected scheduleFlush(): void {
+  public scheduleFlush(): void {
     if (this.dirty.size === 0 || this.isPaused() || typeof window === 'undefined') {
       return
     }
@@ -448,7 +428,7 @@ class Live {
    * overwriting fresher data with an older response.
    */
   protected waitFor(prop: string, now: number): number | null {
-    if (propRefreshes.isRefreshing(prop)) {
+    if (propRefreshes.isRefreshing(prop, this.router.frame)) {
       return null
     }
 
@@ -484,7 +464,7 @@ class Live {
   protected flush(only: string[]): void {
     only.forEach((prop) => this.dirty.delete(prop))
 
-    router.reload({ only, preserveErrors: true })
+    this.router.reload({ only, preserveErrors: true })
   }
 
   protected throttleFor(prop: string): number {
@@ -495,6 +475,131 @@ class Live {
     if (this.pending) {
       window.clearTimeout(this.pending.timeoutId)
       this.pending = null
+    }
+  }
+}
+
+class Live {
+  protected options: LiveOptions | null = null
+  protected transport: AnyLiveTransport | null = null
+  protected frames = new Map<string, { router: Router; live: LiveFrame | null }>()
+  protected subscriptions = new Map<string, { handlers: Set<LiveEventHandler>; unsubscribe: VoidFunction }>()
+
+  public register(router: Router): void {
+    if (typeof window === 'undefined') {
+      return
+    }
+
+    this.frames.get(router.frame)?.live?.destroy()
+    this.frames.set(router.frame, { router, live: this.createFrame(router) })
+  }
+
+  public unregister(router: Router): void {
+    const frame = this.frames.get(router.frame)
+    if (frame?.router === router) {
+      frame.live?.destroy()
+      this.frames.delete(router.frame)
+    }
+  }
+
+  public configure(live: LiveOption): void {
+    if (typeof window === 'undefined' || this.options) {
+      return
+    }
+
+    this.options = isTransport(live) ? { transport: live } : live
+    const transport = this.options.transport
+
+    if (transport.socketId) {
+      socketId.resolveUsingDefault(transport.socketId.bind(transport))
+    }
+
+    this.transport = isChannelTransport(transport)
+      ? {
+          subscribeToChannel: (channel, handler) =>
+            this.subscribe(liveChannelKey(channel), handler, (deliver) =>
+              transport.subscribeToChannel(channel, deliver),
+            ),
+          eventName: transport.eventName?.bind(transport),
+        }
+      : {
+          subscribe: (channel, event, handler) =>
+            this.subscribe(subscriptionKey(channel, event), handler, (deliver) =>
+              transport.subscribe(channel, event, deliver),
+            ),
+        }
+
+    eventHandler.on('pageUpdated', (page: Page, frame: string) => this.frames.get(frame)?.live?.sync(page))
+    propRefreshes.onChange(() => this.frames.forEach(({ live }) => live?.scheduleFlush()))
+    visibility.onChange((hidden) => {
+      if (!hidden) {
+        this.frames.forEach(({ live }) => live?.scheduleFlush())
+      }
+    })
+
+    let wasConnected = false
+    let hasConnected = false
+    transport.onStatusChange?.((connected) => {
+      const reconnected = connected && !wasConnected && hasConnected
+      wasConnected = connected
+      hasConnected ||= connected
+      if (reconnected) {
+        this.frames.forEach(({ live }) => live?.reconnect())
+      }
+    })
+
+    this.frames.forEach((frame, name) => {
+      frame.live = this.createFrame(frame.router)
+      const page = currentPage.get(name)
+      if (page) {
+        frame.live?.sync(page)
+      }
+    })
+  }
+
+  protected createFrame(router: Router): LiveFrame | null {
+    if (!this.options || !this.transport) {
+      return null
+    }
+
+    return new LiveFrame(
+      router,
+      this.transport,
+      this.options.throttle ?? DEFAULT_THROTTLE,
+      this.options.pauseWhenHidden ?? true,
+    )
+  }
+
+  protected subscribe(
+    key: string,
+    handler: LiveEventHandler,
+    subscribe: (deliver: LiveEventHandler) => VoidFunction,
+  ): VoidFunction {
+    let subscription = this.subscriptions.get(key)
+    if (!subscription) {
+      subscription = { handlers: new Set(), unsubscribe: () => {} }
+      this.subscriptions.set(key, subscription)
+      subscription.handlers.add(handler)
+      const handlers = subscription.handlers
+      try {
+        subscription.unsubscribe = subscribe((payload) => {
+          Array.from(handlers).forEach((listener) => listener(payload))
+        })
+      } catch (error) {
+        this.subscriptions.delete(key)
+        throw error
+      }
+    } else {
+      subscription.handlers.add(handler)
+    }
+
+    const active = subscription
+    return () => {
+      active.handlers.delete(handler)
+      if (active.handlers.size === 0 && this.subscriptions.get(key) === active) {
+        this.subscriptions.delete(key)
+        active.unsubscribe()
+      }
     }
   }
 }

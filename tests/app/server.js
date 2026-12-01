@@ -4162,6 +4162,32 @@ app.get('/live', (req, res) => {
   }, delay)
 })
 
+const frameLiveProps = {
+  count: {
+    listeners: [{ channel: { name: 'frame-counts', type: 'public' }, events: ['CountUpdated'] }],
+  },
+}
+
+app.get('/live-frames', (req, res) => {
+  inertia.render(req, res, {
+    component: 'Svelte/LiveFrames',
+    props: { count: `top-${randomUUID()}` },
+    liveProps: frameLiveProps,
+  })
+})
+
+app.get('/live-frames/pane/:name', (req, res) => {
+  inertia.render(req, res, {
+    component: 'Svelte/LiveFramePane',
+    props: { name: req.params.name, count: `${req.params.name}-${randomUUID()}` },
+    liveProps: frameLiveProps,
+  })
+})
+
+app.get('/live-frames/empty', (req, res) =>
+  inertia.render(req, res, { component: 'Svelte/LiveFrameEmpty', props: {} }),
+)
+
 // Live props over the Echo transport. Every channel type is represented, and two
 // props share a channel through different events so the transport has to refcount.
 const echoLiveProps = (drop, swap) => {

@@ -17,7 +17,7 @@
 
   const panePage: Page = {
     component: 'Svelte/FrameInterceptLinksPane',
-    props: {},
+    props: { errors: {} },
     url: '/svelte/frame-intercept-links/inner',
     version: null,
     rescuedProps: [],

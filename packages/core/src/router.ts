@@ -7,6 +7,7 @@ import { fireBeforeEvent, fireClientVisitEvent, fireFlashEvent, fireNavigateEven
 import { isFormData } from './formData'
 import { history } from './history'
 import { InitialVisit } from './initialVisit'
+import { live } from './live'
 import { setPathPreservingIdentity, stripTopLevelUndefined } from './objectUtils'
 import { page as currentPage } from './page'
 import { polls } from './polls'
@@ -79,6 +80,7 @@ export class Router {
     swapComponent,
     onFlash,
   }: RouterInitParams<ComponentType>): void {
+    live.register(this)
     currentPage.init({
       initialPage,
       resolveComponent,
@@ -434,6 +436,7 @@ export class Router {
    * frame that owns this router is unmounted. Safe to call multiple times.
    */
   public destroy(): void {
+    this.deactivateLive()
     this.cancelAll()
     this.removePopstateHandler?.()
     this.removePageshowHandler?.()
@@ -442,6 +445,11 @@ export class Router {
     // Only clean up per-frame event handlers for non-top frames.
     // We intentionally keep the page state (including rememberedState)
     // so that useRemember data survives frame unmount/remount cycles.
+  }
+
+  /** @internal Release live subscriptions without destroying an externally owned router. */
+  public deactivateLive(): void {
+    live.unregister(this)
   }
 
   /**

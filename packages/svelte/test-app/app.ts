@@ -26,7 +26,7 @@ function getHttpConfig(): HttpClient | HttpClientOptions | undefined {
 createInertiaApp({
   // Only the live props page has a manifest, and the fake transport registers a
   // socket id resolver that other tests don't expect
-  ...(window.location.pathname === '/live' && {
+  ...(['/live', '/live-frames'].includes(window.location.pathname) && {
     live: {
       transport: fakeLiveTransport(),
       // Opt-in so the tests that rely on the defaults keep their timings

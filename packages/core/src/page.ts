@@ -262,9 +262,7 @@ class CurrentFramePage {
     this.page = page
 
     setPendingDeferredProps(page.props, pendingDeferredProps, this.frame)
-    if (this.frame === DEFAULT_FRAME) {
-      eventHandler.fireInternalEvent('pageUpdated', page)
-    }
+    eventHandler.fireInternalEvent('pageUpdated', page, this.frame)
   }
 
   protected pendingDeferredPropsFor(page: Page): Page['deferredProps'] {

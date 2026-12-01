@@ -139,6 +139,7 @@
   }
 
   let booted = $state(false)
+  let destroyed = false
   // When true, the next component mount triggers a scroll-restore (used by the
   // history-decrypt path so scroll is restored after content has rendered).
   let pendingRestoreScroll = $state(false)
@@ -198,7 +199,7 @@
   const isServer = typeof window === 'undefined'
 
   function initRouter(initial: Page): void {
-    if (isServer || booted) {
+    if (isServer || booted || destroyed) {
       return
     }
 
@@ -232,10 +233,13 @@
   }
 
   onDestroy(() => {
+    destroyed = true
     // Only destroy routers that were created by this Frame instance (not ones
     // passed in via the router prop — the caller owns those).
     if (!router) {
       frameRouter.destroy()
+    } else {
+      frameRouter.deactivateLive()
     }
   })
 

@@ -159,6 +159,7 @@ export type LiveEventDetails = {
   channel: LiveChannel
   event: string
   payload: unknown
+  frame: string
 }
 
 export interface PageFlashData {
