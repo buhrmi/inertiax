@@ -6,6 +6,13 @@ This fork of Inertia.js removes Vue and React adapters, replaces Axios with
 
 ---
 
+## [11.3.1]
+
+### Fixed
+- History traversal fires a `navigate` event even when the frame's page is unchanged.
+
+---
+
 ## [11.3.0]
 
 Merged upstream `3.x` through `v3.11.0`, retaining Svelte-only support,

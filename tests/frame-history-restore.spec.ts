@@ -60,6 +60,32 @@ test('scroll-region is restored within same Frame on popstate', async ({ page })
   expect(restoredTop).toBeGreaterThan(0)
 })
 
+test('unchanged history traversal fires navigate without restoring frame scroll', async ({ page }) => {
+  await page.goto('/svelte/frame-scroll-history')
+  await expect(page.getByTestId('scroll-history-step')).toHaveText('0')
+
+  await page.evaluate(() => {
+    window.history.pushState(window.history.state, '')
+  })
+
+  const scrollRegion = page.getByTestId('scroll-region')
+  await scrollRegion.evaluate((el) => el.scrollTo(0, 400))
+  await expect.poll(() => scrollRegion.evaluate((el) => el.scrollTop)).toBe(400)
+
+  const navigated = page.evaluate(() => {
+    return new Promise<void>((resolve) => {
+      document.addEventListener('inertia:navigate', (event) => {
+        const detail = (event as CustomEvent).detail
+        if (detail.frame === '/svelte/frame-scroll-history/pane' && detail.type === 'history') resolve()
+      })
+    })
+  })
+
+  await page.goBack()
+  await navigated
+  await expect.poll(() => scrollRegion.evaluate((el) => el.scrollTop)).toBe(400)
+})
+
 test('Frame restores state and scroll position on browser reload', async ({ page }) => {
   test.setTimeout(20_000)
 

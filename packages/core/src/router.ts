@@ -236,6 +236,7 @@ export class Router {
         // If this frame's page hasn't changed, another frame pushed this
         // history entry.  Skip setQuietly/restore to avoid clobbering scroll.
         if (!currentPage.isCleared(this.frame) && isEqual(currentPage.getWithoutFlashData(this.frame), data)) {
+          fireNavigateEvent(currentPage.get(this.frame), this.frame, { type: 'history' })
           return
         }
 

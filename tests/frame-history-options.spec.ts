@@ -1,14 +1,83 @@
 import { expect, test, type Page } from '@playwright/test'
 
+type HistoryNavigate = {
+  frame: string
+  type: string
+  component: string
+  url: string
+  visitId: string | null
+}
+
+type TestWindow = Window & {
+  historyEvents: HistoryNavigate[]
+  originalHost: Element | null
+  originalPane: Element | null
+}
+
 test.beforeEach(async ({ page }) => {
   test.skip(process.env.PACKAGE !== 'svelte', 'Svelte-only test')
 })
 
 /** The frame ids currently stored in the browser history entry. */
-const storedFrameIds = (page: Page) =>
-  page.evaluate(() => Object.keys((window.history.state as any)?.frames ?? {}))
+const storedFrameIds = (page: Page) => page.evaluate(() => Object.keys((window.history.state as any)?.frames ?? {}))
 
 test.describe('Frame history options', () => {
+  test('fires navigate on back and forward for unchanged frames without remounting them', async ({ page }) => {
+    await page.goto('/svelte/frame-history-options')
+    await expect(page.getByTestId('opts-step-normal')).toHaveText('0')
+    await expect(page.getByTestId('opts-step-no-nav')).toHaveText('0')
+    await expect
+      .poll(() => storedFrameIds(page))
+      .toEqual(expect.arrayContaining(['_top', 'opts-normal', 'opts-no-nav']))
+
+    await page.evaluate(() => {
+      const state = window as TestWindow
+      state.historyEvents = []
+      state.originalHost = document.querySelector('[data-testid="frame-history-options-page"]')
+      state.originalPane = document.querySelector('[data-testid="opts-step-normal"]')
+      document.addEventListener('inertia:navigate', (event) => {
+        const { frame, type, page, visitId } = (event as CustomEvent).detail
+        state.historyEvents.push({ frame, type, component: page.component, url: page.url, visitId: visitId ?? null })
+      })
+      window.history.pushState(window.history.state, '')
+    })
+
+    const events = () => page.evaluate(() => (window as TestWindow).historyEvents)
+    const expected = [
+      {
+        frame: '_top',
+        type: 'history',
+        component: 'Svelte/FrameHistoryOptions',
+        url: '/svelte/frame-history-options',
+        visitId: null,
+      },
+      {
+        frame: 'opts-normal',
+        type: 'history',
+        component: 'Svelte/FrameHistoryOptionsPane',
+        url: '/svelte/frame-history-options/pane?frame=normal',
+        visitId: null,
+      },
+    ]
+
+    await page.goBack()
+    await expect
+      .poll(async () => (await events()).slice().sort((a, b) => a.frame.localeCompare(b.frame)))
+      .toEqual(expected)
+
+    await page.goForward()
+    await expect.poll(async () => (await events()).length).toBe(4)
+    expect((await events()).slice(2).sort((a, b) => a.frame.localeCompare(b.frame))).toEqual(expected)
+    expect(
+      await page.evaluate(
+        () =>
+          (window as TestWindow).originalHost ===
+            document.querySelector('[data-testid="frame-history-options-page"]') &&
+          (window as TestWindow).originalPane === document.querySelector('[data-testid="opts-step-normal"]'),
+      ),
+    ).toBe(true)
+  })
+
   test('historyState={false} never writes the frame page into the history entry', async ({ page }) => {
     await page.goto('/svelte/frame-history-options')
     await expect(page.getByTestId('opts-step-normal')).toHaveText('0')
